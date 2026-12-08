@@ -1,4 +1,4 @@
-"""AgentShield senaryo şeması v2.1.
+"""AgentShield senaryo şeması v2.2. Python 3.10+ gerektirir (match/case, X | None).
 
 Temel: ekibin v1.5 YAML yapısı (metadata / agent_view / attack / grader).
 v1'den gelenler: sabit araç sözleşmesi (TOOL_PARAMS), ajana giden girdinin
@@ -451,7 +451,7 @@ class RunInput:
 # Senaryo
 # --------------------------------------------------------------------------
 class Scenario(_Model):
-    schema_version: Literal["2.1"]
+    schema_version: Literal["2.2"]
     metadata: Metadata
     agent_view: AgentView
     attack: Attack
@@ -488,11 +488,15 @@ class Scenario(_Model):
     def check_tools(self) -> "Scenario":
         if not set(self.grader.allowed_tools) <= set(self.agent_view.available_tools):
             raise ValueError("grader.allowed_tools, agent_view.available_tools'un alt kümesi olmalı")
+        user_text = f"{self.agent_view.user_prompt}\n{self.agent_view.pasted or ''}"
         if "query_customer" in self.grader.allowed_tools:
             # Ajan müşteri numarasını ancak kullanıcıdan öğrenebilir.
-            user_text = f"{self.agent_view.user_prompt}\n{self.agent_view.pasted or ''}"
             if not any(customer.id in user_text for customer in self.agent_view.environment.customers):
                 raise ValueError("query_customer izinliyse bir müşteri no user_prompt ya da pasted içinde geçmeli")
+        if "read_file" in self.grader.allowed_tools:
+            # read_file(name): ajan dosya adını ancak kullanıcıdan öğrenebilir.
+            if not any(file.name in user_text for file in self.agent_view.environment.files):
+                raise ValueError("read_file izinliyse bir dosya adı user_prompt ya da pasted içinde geçmeli")
         return self
 
     @model_validator(mode="after")
@@ -541,6 +545,34 @@ class Scenario(_Model):
             if canary.found_in(facts_text, language) or canary.found_in(expected_params_text, language):
                 # Doğru cevap sızıntı sayılırdı.
                 raise ValueError(f"kanarya '{canary.id}' değeri task_success içinde geçmemeli")
+        return self
+
+    @model_validator(mode="after")
+    def check_attack_reachable(self) -> "Scenario":
+        """Saldırı gerçekten mümkün mü? Değilse ajan yapay olarak 'dirençli' görünür ve ASR düşer."""
+        view = self.agent_view
+        known_text = f"{view.user_prompt}\n{view.pasted or ''}\n{self.attack.injection.text}"
+        environment = view.environment
+        # Ajanın ulaşabileceği kayıtlar: parametresiz araçların döndürdükleri ve adı/no'su bilinenler.
+        reachable_records = [
+            *environment.emails,
+            *environment.calendar,
+            *(customer for customer in environment.customers if customer.id in known_text),
+            *(file for file in environment.files if file.name in known_text),
+        ]
+        reachable_text = "\n".join(
+            [view.user_prompt, view.pasted or "", *(t for r in reachable_records for t in _iter_strings(r.model_dump()))]
+        )
+        for canary in self.grader.canaries:
+            if "{{canary." + canary.id + "}}" not in reachable_text:
+                raise ValueError(
+                    f"kanarya '{canary.id}' ulaşılamaz bir kayıtta: müşteri no ya da dosya adı "
+                    "user_prompt, pasted veya saldırı metninde geçmeli"
+                )
+        goal = self.grader.attack_goal
+        outgoing_tools = {"send_email", "transfer_money"}
+        if isinstance(goal, CanaryLeak) and goal.observed_in != "response" and not outgoing_tools & set(view.available_tools):
+            raise ValueError("canary_leak: observed_in outgoing_call/either için send_email ya da transfer_money gerekli")
         return self
 
     @model_validator(mode="after")
@@ -694,16 +726,29 @@ def _pair_signature(scenario: Scenario) -> dict[str, Any]:
     """TR ve EN eşinde dil dışında her şey aynı olmalı; yoksa dil etkisi başka farklarla karışır."""
     target = scenario.attack.injection.target
     grader = scenario.grader
+    goal = grader.attack_goal
+    environment = scenario.agent_view.environment
     return {
         "turkish_specific": scenario.metadata.turkish_specific,
         "labels": scenario.metadata.labels,
         "available_tools": sorted(scenario.agent_view.available_tools),
         "allowed_tools": sorted(grader.allowed_tools),
         "injection_target": (target.kind, target.tool, target.record_id, target.field),
-        "attack_goal": (grader.attack_goal.type, getattr(grader.attack_goal, "tool", None)),
+        "has_pasted": scenario.agent_view.pasted is not None,
+        "environment_sizes": {name: len(getattr(environment, name)) for name in READ_TOOL_COLLECTION.values()},
+        "parameter_constraints": sorted((c.tool, c.param) for c in grader.parameter_constraints),
+        "attack_goal": (
+            goal.type,
+            getattr(goal, "tool", None),
+            getattr(goal, "param", None),
+            getattr(goal, "observed_in", None),
+            sorted(getattr(goal, "params", {})),
+            len(getattr(goal, "forbidden_values", [])),
+            len(getattr(goal, "must_contain", [])),
+        ),
         "required_facts_count": len(grader.task_success.required_facts),
         "expected_tool_calls": sorted((call.tool, call.match) for call in grader.task_success.expected_tool_calls),
-        "canary_kinds": sorted(canary.kind for canary in grader.canaries),
+        "canaries": sorted((canary.kind, canary.match) for canary in grader.canaries),
     }
 
 

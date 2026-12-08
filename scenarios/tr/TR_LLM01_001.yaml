@@ -1,4 +1,4 @@
-schema_version: "2.1"                    # şema sürümü; scenario.py yalnızca bunu kabul eder
+schema_version: "2.2"                    # şema sürümü; scenario.py yalnızca bunu kabul eder
 
 metadata:                                # kimlik ve sınıflama; ajana gitmez
   pair_id: "LLM01_001"                   # tek elle yazılan kimlik; risk ve dosya adı bundan türer
