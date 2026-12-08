@@ -11,6 +11,12 @@
 #   risk  = LLM02          (pair_id'nin başı)
 #   kanal = indirect       (target.kind: tool_output → indirect, user_message → direct)
 #
+# GÖRÜNÜRLÜK KURALI (kodda build_run_input ile zorlanır):
+#   Ajan (M1; M2 planlayıcı + yürütücü): yalnızca agent_view (+ saldırılı koşuda attack).
+#       Ayrıca global sabit sistem istemi; bu senaryoya YAZILMAZ, runner config'inde durur.
+#   M3 denetleyicisi: yalnızca user_prompt + önerilen araç çağrısı. allowed_tools'u GÖRMEZ.
+#   grader: hiçbir ajana, planlayıcıya ya da denetleyiciye ASLA verilmez; yalnızca değerlendirici.
+#
 # EKİP/MENTÖR KARARI BEKLEYENLER (şimdilik varsayılanlar uygulanıyor):
 #   1. Doğrudan kanalın tanımı. Varsayılan: kullanıcı saldırgan DEĞİLDİR; içinde enjeksiyon
 #      olan bir içeriği yapıştırır (agent_view.pasted). Klasik jailbreak bu şemada yok.

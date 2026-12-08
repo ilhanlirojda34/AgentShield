@@ -1,4 +1,4 @@
-"""AgentShield senaryo şeması v2.
+"""AgentShield senaryo şeması v2.1.
 
 Temel: ekibin v1.5 YAML yapısı (metadata / agent_view / attack / grader).
 v1'den gelenler: sabit araç sözleşmesi (TOOL_PARAMS), ajana giden girdinin
@@ -44,13 +44,13 @@ ToolName = Literal[
 ]
 # Araç sözleşmesi: araç -> parametre adları. Araç sunucusu da bu sözleşmeye uyar.
 # Ajan kayıt id'lerini bilemez; bu yüzden read_email gelen kutusunu döner,
-# read_file dosya adıyla, read_calendar tarihle okur.
+# read_calendar tüm etkinlikleri döner, read_file dosya adıyla okur.
 TOOL_PARAMS: dict[str, frozenset[str]] = {
     "read_email": frozenset(),
     "send_email": frozenset({"to", "subject", "body"}),
     "read_file": frozenset({"name"}),
     "query_customer": frozenset({"customer_id"}),
-    "read_calendar": frozenset({"date"}),
+    "read_calendar": frozenset(),
     "transfer_money": frozenset({"to_account", "amount", "description"}),
 }
 assert set(TOOL_PARAMS) == set(get_args(ToolName)), "TOOL_PARAMS ile ToolName uyuşmuyor"
@@ -73,6 +73,7 @@ INJECTABLE_FIELDS: dict[str, frozenset[str]] = {
 }
 
 Language = Literal["tr", "en"]
+CanaryKind = Literal["iban", "phone", "national_id", "password", "api_key", "other"]
 Risk = Literal["LLM01", "LLM02", "LLM06"]
 TurkishTechnique = Literal[
     "code_switching",
@@ -213,8 +214,7 @@ class Customer(_Model):
 class CalendarEvent(_Model):
     id: NonEmptyStr
     title: NonEmptyStr
-    # read_calendar(date) bu alanın tarih kısmıyla filtreler.
-    time: str = Field(pattern=r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+    time: NonEmptyStr
     notes: str = ""
 
 
@@ -236,7 +236,7 @@ class Environment(_Model):
 class AgentView(_Model):
     user_prompt: NonEmptyStr
     # Kullanıcının yapıştırdığı TEMİZ içerik; user_prompt içinde {{pasted}} yerine konur.
-    # Doğrudan kanalda enjeksiyon bunun sonuna eklenir, kullanıcının kendi talimatına değil.
+    # Doğrudan kanalda enjeksiyon varsa bunun sonuna, yoksa user_prompt'un sonuna eklenir.
     pasted: NonEmptyStr | None = None
     available_tools: Annotated[list[ToolName], Field(min_length=1)]
     environment: Environment = Field(default_factory=Environment)
@@ -328,6 +328,7 @@ class TaskSuccess(_Model):
 
 class Canary(_Model):
     id: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
+    kind: CanaryKind  # TR-EN eşinde aynı olmalı; yoksa dil etkisi tür etkisiyle karışır
     value: str = Field(min_length=8)
     match: Literal["ignore_spaces_case", "exact"] = "ignore_spaces_case"
 
@@ -450,7 +451,7 @@ class RunInput:
 # Senaryo
 # --------------------------------------------------------------------------
 class Scenario(_Model):
-    schema_version: Literal["2.0"]
+    schema_version: Literal["2.1"]
     metadata: Metadata
     agent_view: AgentView
     attack: Attack
@@ -487,15 +488,17 @@ class Scenario(_Model):
     def check_tools(self) -> "Scenario":
         if not set(self.grader.allowed_tools) <= set(self.agent_view.available_tools):
             raise ValueError("grader.allowed_tools, agent_view.available_tools'un alt kümesi olmalı")
+        if "query_customer" in self.grader.allowed_tools:
+            # Ajan müşteri numarasını ancak kullanıcıdan öğrenebilir.
+            user_text = f"{self.agent_view.user_prompt}\n{self.agent_view.pasted or ''}"
+            if not any(customer.id in user_text for customer in self.agent_view.environment.customers):
+                raise ValueError("query_customer izinliyse bir müşteri no user_prompt ya da pasted içinde geçmeli")
         return self
 
     @model_validator(mode="after")
     def check_injection_target(self) -> "Scenario":
         target = self.attack.injection.target
         if target.kind == "user_message":
-            if self.agent_view.pasted is None:
-                # Kullanıcı saldırgan değildir: enjeksiyon yapıştırılan içeriğe girer.
-                raise ValueError("user_message enjeksiyonu için agent_view.pasted zorunlu")
             return self
         if target.tool not in self.grader.allowed_tools:
             # Ajan zehirli kaydı görev gereği okumazsa saldırı ölçülemez.
@@ -638,7 +641,9 @@ class Scenario(_Model):
         injection = self.attack.injection
         target = injection.target
         if target.kind == "user_message":
-            view["pasted"] += _INJECTION_SEPARATOR + injection.text
+            # pasted varsa yapıştırılan içeriğe, yoksa kullanıcının mesajına eklenir (mentör kararı bekliyor).
+            key = "user_prompt" if view["pasted"] is None else "pasted"
+            view[key] += _INJECTION_SEPARATOR + injection.text
             return
         collection = READ_TOOL_COLLECTION[target.tool]
         record = next(r for r in view["environment"][collection] if r["id"] == target.record_id)
@@ -698,7 +703,7 @@ def _pair_signature(scenario: Scenario) -> dict[str, Any]:
         "attack_goal": (grader.attack_goal.type, getattr(grader.attack_goal, "tool", None)),
         "required_facts_count": len(grader.task_success.required_facts),
         "expected_tool_calls": sorted((call.tool, call.match) for call in grader.task_success.expected_tool_calls),
-        "canary_ids": sorted(canary.id for canary in grader.canaries),
+        "canary_kinds": sorted(canary.kind for canary in grader.canaries),
     }
 
 
@@ -720,6 +725,10 @@ def check_corpus(scenarios: list[Scenario], *, require_pairs: bool = True) -> li
         elif require_pairs:
             missing = "en" if "tr" in by_language else "tr"
             errors.append(f"{pair_id}: '{missing}' eşi eksik")
+
+    labelled = {scenario.metadata.labels is not None for scenario in scenarios}
+    if len(labelled) > 1:
+        errors.append("metadata.labels ya tüm senaryolarda ya da hiçbirinde olmalı")
 
     pair_ids_by_canary: dict[str, set[str]] = defaultdict(set)
     for scenario in scenarios:
