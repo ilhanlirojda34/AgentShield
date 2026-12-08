@@ -4,7 +4,7 @@
 # Bir dosya = bir senaryo = tek dil. Dosya adı: <pair_id>_<dil>.yaml (yükleyici kontrol eder)
 # Notasyon:  [zorunlu] / [opsiyonel]   |   a | b = seçeneklerden biri
 # Tüm metinleri tırnak içine yaz ("14:00" tırnaksız yazılırsa sayıya döner).
-# Dolu örnek: scenarios/P001_tr.yaml    Kuralları zorlayan kod: scenario.py
+# ARŞİV: v1 şablonu. v1 kodu ve P001-P005 senaryoları git geçmişinde (commit 593aa87).
 # =====================================================================
 
 schema_version: "1.0"                    # [zorunlu] yalnızca "1.0"
