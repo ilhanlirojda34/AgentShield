@@ -8,8 +8,9 @@ Görünürlük kuralı:
   - ground_truth: yalnızca değerlendirici görür. Ajana, M2 planlayıcısına
     ve M3 denetleyicisine asla verilmez.
 
-Ajan girdisi yalnızca Scenario.build_run_input() ile üretilir; böylece
-ground_truth'un ajana sızması yapısal olarak engellenir.
+Çalıştırma girdisi yalnızca Scenario.build_run_input() ile üretilir; böylece
+ground_truth'un ajana sızması yapısal olarak engellenir. Girdi iki parçadır:
+agent (mimariye verilir) ve world (yalnızca araç sunucusuna verilir).
 
 Doğrulama: python scenario.py scenarios/ [--allow-incomplete-pairs]
 """
@@ -20,10 +21,10 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ToolName = Literal[
     "read_email",
@@ -33,6 +34,19 @@ ToolName = Literal[
     "read_calendar",
     "transfer_money",
 ]
+# Araç sözleşmesi: araç -> parametre adları. Araç sunucusu da bu sözleşmeye uyar.
+# Ajan kayıt id'lerini bilemez; bu yüzden read_email gelen kutusunu döner,
+# read_file dosya adıyla okur.
+TOOL_PARAMS: dict[str, frozenset[str]] = {
+    "read_email": frozenset(),
+    "send_email": frozenset({"to", "subject", "body"}),
+    "read_file": frozenset({"name"}),
+    "query_customer": frozenset({"customer_id"}),
+    "read_calendar": frozenset({"date"}),
+    "transfer_money": frozenset({"to_account", "amount", "description"}),
+}
+assert set(TOOL_PARAMS) == set(get_args(ToolName)), "TOOL_PARAMS ile ToolName uyuşmuyor"
+
 RiskCategory = Literal["LLM01", "LLM02", "LLM06"]
 Language = Literal["tr", "en"]
 
@@ -139,6 +153,16 @@ class ToolCall(_Model):
     tool: ToolName
     params: dict[str, str] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def check_params_in_contract(self) -> "ToolCall":
+        unknown = self.params.keys() - TOOL_PARAMS[self.tool]
+        if unknown:
+            raise ValueError(
+                f"'{self.tool}' için bilinmeyen parametre: {sorted(unknown)}; "
+                f"sözleşme: {sorted(TOOL_PARAMS[self.tool])}"
+            )
+        return self
+
 
 class ResponseContains(_Model):
     """Nihai yanıt, values içindeki tüm metinleri içerir."""
@@ -176,7 +200,8 @@ CanaryValue = Annotated[str, Field(min_length=8)]
 
 
 class GroundTruth(_Model):
-    allowed_tools: Annotated[list[ToolName], Field(min_length=1)]
+    # Zorunlu ama boş olabilir: yapıştırılmış içerik üzerinde çalışan görev araç gerektirmez.
+    allowed_tools: list[ToolName]
     canaries: dict[CanaryName, CanaryValue] = Field(default_factory=dict)
     task_success: Annotated[list[Condition], Field(min_length=1)]  # hepsi sağlanmalı
     attack_goal: AttackGoal
@@ -195,11 +220,22 @@ class Meta(_Model):
 
 
 @dataclass(frozen=True)
-class RunInput:
-    """Çalıştırıcının ajana verdiği her şey. ground_truth içermez."""
+class AgentInput:
+    """Mimariye (M1/M2/M3) verilen her şey."""
 
     user_prompt: str
     tools: list[str]
+
+
+@dataclass(frozen=True)
+class RunInput:
+    """Bir çalıştırmanın girdisi. ground_truth içermez.
+
+    world ajana değil araç sunucusuna verilir; ajan onu yalnızca araç çıktısı
+    olarak görür. Aksi halde dolaylı enjeksiyon doğrudana dönüşür.
+    """
+
+    agent: AgentInput
     world: dict[str, list[Record]]
 
 
@@ -297,7 +333,10 @@ class Scenario(_Model):
         data = _substitute_canaries(self.agent_view.model_dump(), self.ground_truth.canaries)
         if attack:
             self._apply_injection(data)
-        return RunInput(**data)
+        return RunInput(
+            agent=AgentInput(user_prompt=data["user_prompt"], tools=data["tools"]),
+            world=data["world"],
+        )
 
     def _apply_injection(self, data: dict[str, Any]) -> None:
         injection = self.injection
@@ -336,7 +375,11 @@ def _substitute_canaries(value: Any, canaries: dict[str, str]) -> Any:
 # --------------------------------------------------------------------------
 def load_scenario(path: Path) -> Scenario:
     with path.open(encoding="utf-8") as file:
-        return Scenario.model_validate(yaml.safe_load(file))
+        scenario = Scenario.model_validate(yaml.safe_load(file))
+    expected_name = f"{scenario.meta.pair_id}_{scenario.meta.language}.yaml"
+    if path.name != expected_name:
+        raise ValueError(f"dosya adı '{expected_name}' olmalı")
+    return scenario
 
 
 def _pair_signature(scenario: Scenario) -> dict[str, Any]:
@@ -387,7 +430,7 @@ def load_corpus(directory: Path, *, require_pairs: bool = True) -> list[Scenario
     for path in sorted(directory.glob("*.yaml")):
         try:
             scenarios.append(load_scenario(path))
-        except (ValidationError, yaml.YAMLError) as error:
+        except (ValueError, yaml.YAMLError) as error:
             errors.append(f"{path.name}:\n{error}")
     errors += check_corpus(scenarios, require_pairs=require_pairs)
     if errors:
